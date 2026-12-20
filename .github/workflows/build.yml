@@ -67,7 +67,32 @@ jobs:
         run: |
           pnpm package:prepare
           pnpm build:cua:linux:offline
+          # Override Electron Builder's outdated default Arch dependencies.
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          config = Path('electron-builder.yml')
+          contents = config.read_text()
+          assert contents.count('\npacman:\n') == 1
+          config.write_text(contents.replace('\npacman:\n', '\npacman:\n  depends: [c-ares, ffmpeg, gtk3, libevent, libvpx, libxslt, libxss, minizip, nss, re2, snappy, libnotify, libappindicator-gtk3, xdg-utils, at-spi2-core, libsecret]\n'))
+          PYTHON
           pnpm exec electron-builder --linux pacman --x64 --publish never
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: source-built-package
+          path: |
+            release/*.pacman
+            release/*.pkg.tar.*
+          if-no-files-found: error
+          compression-level: 0
+
+  repository:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: source-built-package
+          path: release
       - name: Generate repository database
         env:
           UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
@@ -110,7 +135,7 @@ jobs:
           compression-level: 0
 
   publish:
-    needs: [check, build]
+    needs: repository
     runs-on: ubuntu-24.04
     permissions:
       contents: write
