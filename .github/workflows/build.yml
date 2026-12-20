@@ -1,0 +1,133 @@
+name: Build and publish pacman repository
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '23 3 * * *'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+
+concurrency:
+  group: pacman-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.upstream.outputs.tag }}
+      build: ${{ steps.upstream.outputs.build }}
+    steps:
+      - name: Check latest upstream release
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/milind-soni/OpenMausBot/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]] && gh release download pacman --repo "$REPO" --pattern published-version.txt --output published-version.txt && [[ $(cat published-version.txt) == "$tag" ]]; then
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'build=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: milind-soni/OpenMausBot
+          ref: ${{ needs.check.outputs.tag }}
+          persist-credentials: false
+      - uses: pnpm/action-setup@ff378ebe6b225b0680b81c1ad4498ae0d1d3a5e3
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: Install Linux packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y at-spi2-core cpio dbus-x11 desktop-file-utils libxi6 libxkbcommon0 libarchive-tools openbox x11-utils xdotool xvfb
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm clean
+      - run: pnpm build:cua:linux
+      - run: dbus-run-session -- xvfb-run -a pnpm smoke:cua-x11-input
+      - name: Build Arch Linux package from source
+        run: |
+          pnpm package:prepare
+          pnpm build:cua:linux:offline
+          pnpm exec electron-builder --linux pacman --x64 --publish never
+      - name: Generate repository database
+        env:
+          UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(release/*.pacman release/*.pkg.tar.*)
+          [[ ${#packages[@]} == 1 ]]
+          mkdir -p repository
+          cp "${packages[0]}" repository/input-package
+          docker run --rm -v "$PWD/repository:/repo" -w /repo archlinux:base-devel bash -euo pipefail -c '
+            read -r name version < <(pacman -Qp input-package)
+            [[ "$name" == openmausbot ]]
+            case $(file -b input-package) in
+              *XZ*) extension=xz ;;
+              *Zstandard*) extension=zst ;;
+              *gzip*) extension=gz ;;
+              *) echo "Unsupported package compression"; exit 1 ;;
+            esac
+            package="$name-$version-x86_64.pkg.tar.$extension"
+            mv input-package "$package"
+            pacman -Qip "$package"
+            repo-add openmausbot.db.tar.gz "$package"
+            cp --remove-destination openmausbot.db.tar.gz openmausbot.db
+            cp --remove-destination openmausbot.files.tar.gz openmausbot.files
+            pacman -Syu --noconfirm
+            pacman -U --noconfirm "$package"
+            test -x /usr/bin/openmausbot
+          '
+          printf '%s\n' "$UPSTREAM_TAG" > repository/published-version.txt
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: pacman-repository
+          path: |
+            repository/*.pkg.tar.*
+            repository/openmausbot.db
+            repository/openmausbot.files
+            repository/published-version.txt
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: pacman-repository
+          path: repository
+      - name: Publish package and pacman database
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! gh release view pacman --repo "$REPO" >/dev/null 2>&1; then
+            gh release create pacman --repo "$REPO" --target "$GITHUB_SHA" --title 'Pacman repository' --notes 'Automatically built from upstream OpenMausBot releases.'
+          fi
+          gh release upload pacman repository/*.pkg.tar.* --repo "$REPO" --clobber
+          gh release upload pacman repository/openmausbot.files repository/openmausbot.db --repo "$REPO" --clobber
+          gh release upload pacman repository/published-version.txt --repo "$REPO" --clobber
