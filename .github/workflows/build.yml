@@ -126,7 +126,7 @@ jobs:
             repo-add openmausbot.db.tar.gz "$package"
             cp --remove-destination openmausbot.db.tar.gz openmausbot.db
             cp --remove-destination openmausbot.files.tar.gz openmausbot.files
-            # The container inherits Ubuntu's restricted user namespaces.
+            # The container inherits the Ubuntu host user-namespace restrictions.
             # Install the policy tools so upstream can stage its AppArmor profile.
             pacman -Syu --noconfirm apparmor
             printf "\n[openmausbot]\nSigLevel = Optional\nServer = file:///repo\n" >> /etc/pacman.conf
