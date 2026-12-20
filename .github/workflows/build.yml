@@ -2,12 +2,13 @@ name: Build and publish pacman repository
 
 on:
   workflow_dispatch:
+    inputs:
+      reuse_run_id:
+        description: 'Optional previous workflow run ID containing a source-built-package artifact'
+        required: false
+        type: string
   schedule:
     - cron: '23 3 * * *'
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/build.yml'
 
 concurrency:
   group: pacman-publish
@@ -41,7 +42,7 @@ jobs:
 
   build:
     needs: check
-    if: needs.check.outputs.build == 'true'
+    if: needs.check.outputs.build == 'true' && !inputs.reuse_run_id
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -87,12 +88,18 @@ jobs:
 
   repository:
     needs: [check, build]
+    if: always() && needs.check.result == 'success' && needs.check.outputs.build == 'true' && (needs.build.result == 'success' || (needs.build.result == 'skipped' && inputs.reuse_run_id != ''))
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/download-artifact@v7
         with:
           name: source-built-package
           path: release
+          run-id: ${{ inputs.reuse_run_id || github.run_id }}
+          github-token: ${{ github.token }}
       - name: Generate repository database
         env:
           UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
@@ -103,9 +110,10 @@ jobs:
           [[ ${#packages[@]} == 1 ]]
           mkdir -p repository
           cp "${packages[0]}" repository/input-package
-          docker run --rm -v "$PWD/repository:/repo" -w /repo archlinux:base-devel bash -euo pipefail -c '
+          docker run --rm -e UPSTREAM_TAG -v "$PWD/repository:/repo" -w /repo archlinux:base-devel bash -euo pipefail -c '
             read -r name version < <(pacman -Qp input-package)
             [[ "$name" == openmausbot ]]
+            [[ "$version" == "${UPSTREAM_TAG#v}"-* ]]
             case $(file -b input-package) in
               *XZ*) extension=xz ;;
               *Zstandard*) extension=zst ;;
@@ -118,9 +126,15 @@ jobs:
             repo-add openmausbot.db.tar.gz "$package"
             cp --remove-destination openmausbot.db.tar.gz openmausbot.db
             cp --remove-destination openmausbot.files.tar.gz openmausbot.files
-            pacman -Syu --noconfirm
-            pacman -U --noconfirm "$package"
-            test -x /usr/bin/openmausbot
+            # The container inherits Ubuntu's restricted user namespaces.
+            # Install the policy tools so upstream can stage its AppArmor profile.
+            pacman -Syu --noconfirm apparmor
+            printf "\n[openmausbot]\nSigLevel = Optional\nServer = file:///repo\n" >> /etc/pacman.conf
+            pacman -Sy --noconfirm openmausbot
+            pacman -Q openmausbot
+            test -x /opt/OpenMausBot/openmausbot
+            test "$(stat -c %a /opt/OpenMausBot/chrome-sandbox)" == 4755
+            pacman -Ql openmausbot | grep -E "(/usr/bin/|/usr/share/applications/)"
           '
           printf '%s\n' "$UPSTREAM_TAG" > repository/published-version.txt
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
